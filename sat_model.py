@@ -28,6 +28,7 @@ from .decoder import build_decoder
 from .position_encoding import position_encoding_xy
 from .criterion import SetCriterion
 from .dn_components import prepare_for_cdn, dn_post_process
+from .safa import SAFASmallTokenRefiner
 import copy
 
 from configs.paths import smpl_model_path
@@ -120,6 +121,15 @@ class Model(nn.Module):
             self.scale_head = MLP(encoder.embed_dim, encoder.embed_dim, 2, 4)
             self.encoder_patch_proj = _get_clones(encoder.patch_embed.proj, 2)
             self.encoder_patch_norm = _get_clones(encoder.patch_embed.norm, 2)
+
+            # Scale-Aware Frequency Attention (SAFA) for small-person HR tokens
+            self.use_safa = sat_cfg.get('use_safa', True)
+            if self.use_safa:
+                self.safa_refiner = SAFASmallTokenRefiner(
+                    dim=encoder.embed_dim,
+                    attn_dim=sat_cfg.get('safa_dim', encoder.embed_dim),
+                    window_size=sat_cfg.get('safa_window', 8),
+                )
 
             if sat_cfg['lvl_embed']:
                 # same as level_embed in Deformable-DETR
@@ -382,6 +392,14 @@ class Model(nn.Module):
             x_list = self.encoder.forward_specific_layers_list(x_list, end=self.sat_cfg['get_map_layer'], get_feature=False)
             lvl0_tokens = torch.cat([x[:, 1 + self.encoder.num_register_tokens:, :].squeeze(0) for x in x_list], dim=0)
             assert len(lvl0_pos_x) == len(lvl0_tokens)
+
+            # Refine small-person HR tokens via foreground-masked SAFA intra-window spectral gating
+            if self.use_safa:
+                lvl0_tokens, safa_outputs = self.safa_refiner(
+                    lvl0_tokens, lvl0_pos_y, lvl0_pos_x, lvl0_token_lens
+                )
+                scale_map_dict['safa_outputs'] = safa_outputs
+
             # also update lvl1 and crs
             lvl1_tokens = updated_lvl1
             cr_token_list = updated_cr_list

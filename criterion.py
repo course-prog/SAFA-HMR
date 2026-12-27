@@ -7,6 +7,7 @@ from utils import box_ops
 from utils.misc import (NestedTensor, nested_tensor_from_tensor_list,
                        accuracy, get_world_size, interpolate,
                        is_dist_avail_and_initialized, inverse_sigmoid)
+from .safa import SAFALoss, HomoscedasticUncertaintyWeighting
 
 def focal_loss(inputs, targets, valid_mask = None, alpha: float = 0.25, gamma: float = 2):
     """
@@ -69,6 +70,8 @@ class SetCriterion(nn.Module):
         self.focal_gamma = focal_gamma
         self.j2ds_norm_scale = j2ds_norm_scale
         self.device = None
+        self.safa_loss_fn = SAFALoss()
+        self.uncertainty_weighting = HomoscedasticUncertaintyWeighting()
 
 
     def loss_boxes(self, loss, outputs, targets, indices, num_instances, **kwargs):
@@ -245,6 +248,33 @@ class SetCriterion(nn.Module):
         tgt_idx = torch.cat([tgt for (_, tgt) in indices])
         return batch_idx, tgt_idx
 
+    def loss_safa(self, loss, outputs, targets, indices, num_instances, **kwargs):
+        assert loss == 'safa'
+        enc_outputs = outputs.get('enc_outputs', None)
+        if enc_outputs is None or 'safa_outputs' not in enc_outputs:
+            return {'safa': torch.tensor(0.0, device=self.device)}
+        return {'safa': self.safa_loss_fn(enc_outputs['safa_outputs']).to(self.device)}
+
+    def compute_uncertainty_weighted_loss(self, losses):
+        """Aggregate per-component losses into the four task groups {map, reg, det, safa}
+        using HomoscedasticUncertaintyWeighting (Eq. 11).
+        """
+        device = next(iter(losses.values())).device
+        zero = torch.tensor(0.0, device=device)
+        grouped = {
+            'map': losses.get('map_confs', zero) + losses.get('map_scales', zero),
+            'reg': (
+                losses.get('poses', zero)
+                + losses.get('betas', zero)
+                + losses.get('j3ds', zero)
+                + losses.get('j2ds', zero)
+                + losses.get('depths', zero)
+            ),
+            'det': losses.get('confs', zero) + losses.get('boxes', zero) + losses.get('giou', zero),
+            'safa': losses.get('safa', zero),
+        }
+        return self.uncertainty_weighting(grouped)
+
     def get_loss(self, loss, outputs, targets, indices, num_instances, **kwargs):
         loss_map = {
             'confs': self.loss_confs,
@@ -254,7 +284,8 @@ class SetCriterion(nn.Module):
             'j3ds': self.loss_L1,
             'j2ds': self.loss_L1,
             'depths': self.loss_normalized_depths,
-            'scale_map': self.loss_scale_map,       
+            'scale_map': self.loss_scale_map,
+            'safa': self.loss_safa,
         }
         # assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](loss, outputs, targets, indices, num_instances, **kwargs)
@@ -265,6 +296,9 @@ class SetCriterion(nn.Module):
         num_valid_instances = {}
         for loss in self.losses:
             num_instances = 0
+            if loss == 'safa':
+                num_valid_instances[loss] = 1.0
+                continue
             if loss != 'scale_map':
                 for t in targets:
                     num_instances += t['pnum'] if loss in t else 0
@@ -332,7 +366,7 @@ class SetCriterion(nn.Module):
 
             l_dict = {}
             for loss in self.losses:
-                if loss == 'scale_map':
+                if loss in ('scale_map', 'safa'):
                     continue
                 l_dict.update(self.get_loss(loss, output_known, targets, dn_pos_idx, num_valid_instances[loss]*scalar, is_dn=True))
 
@@ -347,18 +381,18 @@ class SetCriterion(nn.Module):
             for i, aux_outputs in enumerate(outputs['aux_outputs']):
                 indices = self.matcher(aux_outputs, targets)
                 for loss in self.losses:
-                    if loss == 'scale_map':
+                    if loss in ('scale_map', 'safa'):
                         continue
                     l_dict = self.get_loss(loss, aux_outputs, targets, indices, num_valid_instances[loss])
                     l_dict = {f'{k}.{i}': v for k, v in l_dict.items()}
                     losses.update(l_dict)
 
                 if 'dn_meta' in outputs:
-                    if loss == 'scale_map':
-                        continue
                     aux_outputs_known = output_known['aux_outputs'][i]
                     l_dict={}
                     for loss in self.losses:
+                        if loss in ('scale_map', 'safa'):
+                            continue
                         l_dict.update(self.get_loss(loss, aux_outputs_known, targets, dn_pos_idx, num_valid_instances[loss]*scalar, is_dn=True))
                     l_dict = {k + f'_dn.{i}': v for k, v in l_dict.items()}
                     losses.update(l_dict)
